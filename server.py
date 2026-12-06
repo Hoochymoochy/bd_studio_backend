@@ -22,7 +22,7 @@ Features:
       - GET /api/review/candidates
       - POST /api/review/{id}/approve|decline
       - POST /api/update-queue
-      - POST /api/studio/comments|caption  (Manual Clip Studio)
+      - POST /api/studio/comments|caption|process-to-library  (Manual Clip Studio)
       - POST /api/clips/{id}/render       (render YouTube window → clips/{id}/clip.mp4)
       - CRUD /api/projects                (editor project folders on disk)
 """
@@ -333,6 +333,72 @@ def api_tiktok_publish(
         "variant": variant or "default",
         **result,
     }
+
+
+@app.post("/api/creator-connections/tiktok/publish-upload", tags=["Publishing"])
+async def api_tiktok_publish_upload(
+    file: UploadFile = File(...),
+    caption: str = Form(default=""),
+    privacy: str = Form(default="private"),
+    authorization: Optional[str] = Header(default=None),
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """
+    Direct-post an uploaded editor export (MP4/WebM) to TikTok via Content Posting API.
+    Accepts either X-Braindance-Owner-Id (Studio proxy) or Authorization Bearer JWT
+    so the browser can upload large renders straight to the poster host.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from auth_guard import _extract_bearer, verify_supabase_user
+    from tiktok_publish import publish_video_file
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        token = _extract_bearer(authorization)
+        if token:
+            try:
+                oid = str(verify_supabase_user(token).get("id") or "").strip() or None
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(
+                    status_code=401,
+                    detail=f"Invalid or expired session: {e}",
+                ) from e
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to publish to TikTok.")
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty video upload")
+
+    suffix = Path(file.filename or "export.mp4").suffix.lower() or ".mp4"
+    if suffix not in {".mp4", ".webm", ".mov"}:
+        suffix = ".mp4"
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="tiktok_pub_", suffix=suffix, delete=False) as tmp:
+            tmp.write(raw)
+            tmp_path = Path(tmp.name)
+        result = publish_video_file(
+            oid,
+            tmp_path,
+            title=(caption or "").strip() or "Braindance clip",
+            privacy=(privacy or "private").strip() or "private",
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {"success": True, **result}
 
 
 @app.post("/api/creator-connections/youtube/connect", tags=["Publishing"])
@@ -1631,6 +1697,239 @@ def studio_generate_caption(
         "hook_archetype": result.get("hook_archetype") or result.get("archetype"),
         "custom_prompt": bool(custom_prompt),
         "source_comment": comment_text,
+    }
+
+
+@app.post("/api/studio/process-to-library", tags=["Studio"])
+def studio_process_to_library(
+    payload: dict[str, Any] | None = Body(default=None),
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """
+    Manual Clip Studio → Library via active Discover templates.
+
+    Creates discovery_candidates for one or more YouTube windows, then starts
+    the same approve + full_render_and_queue path as Discover Process so final
+    MP4s land in Library as named template variants.
+    """
+    import threading
+
+    from db import get_supabase, is_configured
+    from discovery.candidates import insert_candidate, public_candidate
+    from discovery.review import approve_candidate, full_render_and_queue
+    from discovery.youtube_meta import normalize_clip_timestamp
+    from templates.loader import SELECT_TEMPLATE_MESSAGE, require_active_templates
+
+    if not is_configured():
+        raise HTTPException(status_code=503, detail="Supabase is not configured.")
+
+    body = payload or {}
+    url = str(body.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+
+    process = body.get("process")
+    if process is None:
+        process = True
+    process = bool(process)
+    generate_caption = bool(body.get("generate_caption", True))
+    video_title = str(body.get("title") or body.get("video_title") or "").strip()
+
+    raw_moments = body.get("moments")
+    moments: list[dict[str, Any]] = []
+    if isinstance(raw_moments, list) and raw_moments:
+        for row in raw_moments:
+            if not isinstance(row, dict):
+                continue
+            start = normalize_clip_timestamp(row.get("start") or row.get("start_time"))
+            end = normalize_clip_timestamp(row.get("end") or row.get("end_time"))
+            if not start or not end:
+                continue
+            moments.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "caption": str(row.get("caption") or "").strip() or None,
+                    "title": str(row.get("title") or video_title or "").strip() or None,
+                    "comments": row.get("comments") or row.get("source_comments") or [],
+                    "comment_text": str(
+                        row.get("comment_text") or row.get("text") or ""
+                    ).strip(),
+                }
+            )
+    else:
+        start = normalize_clip_timestamp(body.get("start") or body.get("start_time"))
+        end = normalize_clip_timestamp(body.get("end") or body.get("end_time"))
+        if not start or not end:
+            raise HTTPException(
+                status_code=400,
+                detail="start/end (or moments[]) are required",
+            )
+        comments = body.get("comments") or body.get("source_comments") or []
+        moments.append(
+            {
+                "start": start,
+                "end": end,
+                "caption": str(body.get("caption") or "").strip() or None,
+                "title": video_title or None,
+                "comments": comments,
+                "comment_text": str(
+                    body.get("comment_text") or body.get("text") or ""
+                ).strip(),
+            }
+        )
+
+    if not moments:
+        raise HTTPException(status_code=400, detail="No valid moments to process")
+    if len(moments) > 12:
+        raise HTTPException(status_code=400, detail="At most 12 moments per request")
+
+    if process:
+        try:
+            require_active_templates()
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e) or SELECT_TEMPLATE_MESSAGE)
+
+    sb = get_supabase()
+    created: list[dict[str, Any]] = []
+    render_ids: list[str] = []
+    failures: list[str] = []
+
+    for moment in moments:
+        caption = moment.get("caption")
+        hook_archetype = None
+        source_comments: list[dict[str, Any]] = []
+        raw_comments = moment.get("comments") or []
+        if isinstance(raw_comments, list):
+            for c in raw_comments:
+                if isinstance(c, dict):
+                    text = str(c.get("text") or "").strip()
+                    if text:
+                        source_comments.append({"text": text, **{k: v for k, v in c.items() if k != "text"}})
+                else:
+                    text = str(c).strip()
+                    if text:
+                        source_comments.append({"text": text})
+
+        comment_text = str(moment.get("comment_text") or "").strip()
+        if not comment_text and source_comments:
+            comment_text = str(source_comments[0].get("text") or "").strip()
+        if comment_text and not any(
+            str(c.get("text") or "").strip() == comment_text for c in source_comments
+        ):
+            source_comments = [{"text": comment_text}, *source_comments]
+
+        if generate_caption and not caption:
+            try:
+                from hook_archetypes import select_archetype
+                from ollama_caption import rewrite_caption_with_ollama
+                from templates.loader import active_caption_prompt
+
+                custom_prompt = None
+                try:
+                    custom_prompt = active_caption_prompt()
+                except Exception:
+                    custom_prompt = None
+                archetype = select_archetype()
+                extras = [
+                    str(c.get("text") or "").strip()
+                    for c in source_comments[1:7]
+                    if str(c.get("text") or "").strip()
+                ]
+                result = rewrite_caption_with_ollama(
+                    comment_text or video_title or "DJ moment",
+                    video_title=video_title or str(moment.get("title") or ""),
+                    entry_timestamp=str(moment["start"]),
+                    extra_comments=extras,
+                    hook_archetype=None if custom_prompt else archetype,
+                    custom_prompt=custom_prompt,
+                )
+                caption = (
+                    result.get("caption")
+                    or comment_text
+                    or video_title
+                    or "DJ Clip"
+                ).strip()
+                hook_archetype = (
+                    str(result.get("hook_archetype") or result.get("archetype") or archetype)
+                    .strip()
+                    .lower()
+                    or None
+                )
+            except Exception as exc:
+                print(f"  [WARN] studio caption failed: {exc}")
+                caption = comment_text or video_title or "DJ Clip"
+
+        if not caption:
+            caption = video_title or "DJ Clip"
+
+        try:
+            row = insert_candidate(
+                sb,
+                youtube_url=url,
+                start_time=moment["start"],
+                end_time=moment["end"],
+                title=moment.get("title") or video_title or None,
+                caption=caption,
+                hook_archetype=hook_archetype,
+                source_comments=source_comments,
+                status="awaiting_review",
+            )
+        except Exception as exc:
+            failures.append(str(exc))
+            continue
+
+        cid = str(row.get("id") or "").strip()
+        if process and cid:
+            try:
+                updated = approve_candidate(sb, cid)
+                render_ids.append(cid)
+                created.append(public_candidate(updated, api_base=_api_public_base()))
+            except Exception as exc:
+                failures.append(f"{cid}: {exc}")
+                created.append(public_candidate(row, api_base=_api_public_base()))
+        else:
+            created.append(public_candidate(row, api_base=_api_public_base()))
+
+    def _render_batch(ids: list[str]) -> None:
+        for cid in ids:
+            try:
+                full_render_and_queue(get_supabase(), cid)
+                print(f"  [studio] full render done for {cid}")
+            except Exception as exc:
+                print(f"  [WARN] studio render failed for {cid}: {exc}")
+
+    if render_ids:
+        threading.Thread(
+            target=_render_batch,
+            args=(list(render_ids),),
+            name=f"studio-library-{render_ids[0][:8]}",
+            daemon=True,
+        ).start()
+
+    if not created and failures:
+        raise HTTPException(status_code=500, detail="; ".join(failures[:3]))
+
+    n = len(created)
+    queued = len(render_ids)
+    if process and queued:
+        message = (
+            f"Processing {queued} moment{'s' if queued != 1 else ''} with active templates — "
+            "watch Library for final results."
+        )
+    elif n:
+        message = (
+            f"Queued {n} moment{'s' if n != 1 else ''} for review in Discover."
+        )
+    else:
+        message = "Nothing created."
+
+    return {
+        "success": True,
+        "candidates": created,
+        "processed": queued,
+        "failures": failures,
+        "message": message,
     }
 
 
