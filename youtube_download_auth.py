@@ -26,6 +26,11 @@ _AUTH_HINTS = (
     "the page needs to be reloaded",
     "http error 401",
     "http error 403",
+    "po token",
+    "potoken",
+    "gvs po",
+    "content playback nonce",
+    "no video formats",
 )
 
 
@@ -41,6 +46,81 @@ def is_youtube_auth_error(message: str | None) -> bool:
     if not text:
         return False
     return any(hint in text for hint in _AUTH_HINTS)
+
+
+def friendly_youtube_download_error(
+    message: str | None,
+    *,
+    stage: str = "download",
+) -> str:
+    """Rewrite cryptic yt-dlp / PO-token errors into actionable UI copy.
+
+    ``stage``:
+      - ``preview`` — Discover building a review preview for a hot moment
+      - ``export`` — full render after approve / studio export
+      - ``download`` — generic
+    """
+    raw = (message or "").strip()
+    if not raw:
+        return raw
+
+    # Already rewritten (idempotent for public_candidate + DB writes).
+    if raw.startswith("Discover couldn't download") or raw.startswith(
+        "Couldn't download the YouTube segment"
+    ):
+        return raw[:2000]
+
+    lower = raw.lower()
+    looks_download = is_youtube_auth_error(raw) or any(
+        hint in lower
+        for hint in (
+            "[download]",
+            "yt-dlp",
+            "download failed",
+            "segment download",
+            "ffmpeg",
+            "http error",
+            "unable to download",
+            "error 403",
+            "error 401",
+        )
+    )
+    if not looks_download:
+        return raw[:2000]
+
+    cookies_fix = "Refresh YouTube download cookies on Discover, then retry."
+    if any(
+        hint in lower
+        for hint in ("po token", "potoken", "gvs po", "content playback nonce")
+    ):
+        reason = (
+            "YouTube rejected the video download (expired/missing download auth). "
+            + cookies_fix
+        )
+    elif is_youtube_auth_error(raw):
+        reason = (
+            "YouTube blocked the video download (sign-in / bot check). "
+            + cookies_fix
+        )
+    else:
+        # Keep a short slice of the raw tool error for debugging.
+        clipped = re.sub(r"\s+", " ", raw)
+        if len(clipped) > 280:
+            clipped = clipped[:277].rstrip() + "…"
+        reason = clipped
+
+    if stage == "preview":
+        prefix = (
+            "Discover couldn't download a preview clip for this moment "
+            "(this happens automatically while scanning the set — you didn't "
+            "start a Library download)."
+        )
+    elif stage == "export":
+        prefix = "Couldn't download the YouTube segment to finish this export."
+    else:
+        prefix = "YouTube download failed."
+
+    return f"{prefix} {reason}".strip()[:2000]
 
 
 def _file_meta(path: Path) -> dict[str, Any]:

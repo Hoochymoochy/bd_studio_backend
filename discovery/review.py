@@ -385,6 +385,8 @@ def full_render_and_queue(supabase, candidate_id: str) -> dict[str, Any]:
             "supabase": db_result,
         }
     except Exception as exc:
+        from youtube_download_auth import friendly_youtube_download_error
+
         # Keep the moment on Discover so the user can fix templates / retry.
         update_candidate(
             supabase,
@@ -393,6 +395,6 @@ def full_render_and_queue(supabase, candidate_id: str) -> dict[str, Any]:
             clip_id=None,
             scheduled_at=None,
             decline_reason=None,
-            error_message=str(exc)[:2000],
+            error_message=friendly_youtube_download_error(str(exc), stage="export"),
         )
         raise

@@ -193,7 +193,9 @@ def process_run(run: dict[str, Any]) -> dict[str, Any]:
             ready.append(public_candidate(updated, api_base=api_base))
             print(f"  [ok] candidate {candidate_id} awaiting_review")
         except Exception as exc:
-            msg = str(exc)[:2000]
+            from youtube_download_auth import friendly_youtube_download_error
+
+            msg = friendly_youtube_download_error(str(exc), stage="preview")
             errors.append(msg)
             update_candidate(sb, candidate_id, status="failed", error_message=msg)
             print(f"  [fail] candidate {candidate_id}: {msg[:200]}")

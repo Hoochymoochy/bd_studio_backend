@@ -433,6 +433,19 @@ def public_candidate(row: dict[str, Any], *, api_base: str = "") -> dict[str, An
     out["variants"] = variants
     out["download_urls"] = download_urls
     out["variant_list"] = variant_list
+
+    # Rewrite cryptic yt-dlp / PO-token errors for Library + Discover UI.
+    err = out.get("error_message")
+    if err:
+        try:
+            from youtube_download_auth import friendly_youtube_download_error
+
+            status = str(out.get("status") or "").strip().lower()
+            stage = "preview" if status == "failed" else "export"
+            out["error_message"] = friendly_youtube_download_error(str(err), stage=stage)
+        except Exception:
+            pass
+
     return out
 
 
