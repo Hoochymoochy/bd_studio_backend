@@ -491,16 +491,48 @@ _VISITOR_DUMP_MESSAGE = (
     "Sign into youtube.com, export cookies again, then Save & test."
 )
 
+# Netscape marks HttpOnly cookies with this domain prefix (must keep for yt-dlp).
+_HTTPONLY_PREFIX = "#HttpOnly_"
+
+
+def _is_netscape_comment(line: str) -> bool:
+    raw = (line or "").lstrip()
+    if not raw.startswith("#"):
+        return False
+    # Real cookie rows: #HttpOnly_.youtube.com	TRUE	/	...
+    return not raw.startswith(_HTTPONLY_PREFIX)
+
+
+def _parse_netscape_row(line: str) -> tuple[bool, list[str]] | None:
+    """
+    Parse one Netscape cookie row.
+
+    Returns (http_only, parts[7+]) or None if not a cookie row.
+    """
+    raw = (line or "").strip()
+    if not raw or _is_netscape_comment(raw):
+        return None
+    http_only = False
+    if raw.startswith(_HTTPONLY_PREFIX):
+        http_only = True
+        raw = raw[len(_HTTPONLY_PREFIX) :]
+    if "\t" in raw:
+        parts = raw.split("\t")
+    else:
+        parts = re.split(r"[ ]{2,}|\s+", raw.strip())
+    if len(parts) < 7:
+        return None
+    return http_only, parts
+
 
 def _cookie_names_from_text(text: str) -> set[str]:
     names: set[str] = set()
     for ln in (text or "").splitlines():
-        raw = ln.strip()
-        if not raw or raw.startswith("#"):
+        parsed = _parse_netscape_row(ln)
+        if not parsed:
             continue
-        parts = raw.split("\t") if "\t" in raw else re.split(r"[ ]{2,}|\s+", raw)
-        if len(parts) >= 6:
-            names.add(parts[5].strip())
+        _http_only, parts = parsed
+        names.add(parts[5].strip())
     return names
 
 
@@ -525,10 +557,9 @@ def validate_netscape_cookies(text: str) -> str:
         raise ValueError("Cookie file is empty.")
 
     # Browsers/extensions sometimes paste without the header; yt-dlp requires it.
+    # Also keep #HttpOnly_ rows — those usually hold the real login cookies.
     lines = cleaned.split("\n")
-    data_lines = [
-        ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")
-    ]
+    data_lines = [ln for ln in lines if _parse_netscape_row(ln) is not None]
     if not data_lines:
         raise ValueError(
             "No cookie rows found. Export a Netscape cookies.txt (Get cookies.txt LOCALLY)."
@@ -538,22 +569,17 @@ def validate_netscape_cookies(text: str) -> str:
     names: set[str] = set()
     normalized_rows: list[str] = []
     for ln in data_lines:
-        # Some editors turn tabs into spaces when pasting — accept 7+ whitespace fields.
-        if "\t" in ln:
-            parts = ln.split("\t")
-        else:
-            parts = re.split(r"[ ]{2,}|\s+", ln.strip())
-        if len(parts) < 7:
-            raise ValueError(
-                "Invalid Netscape cookie row (need 7 tab-separated fields). "
-                "Paste a cookies.txt export, not raw DevTools JSON."
-            )
+        parsed = _parse_netscape_row(ln)
+        if not parsed:
+            continue
+        http_only, parts = parsed
         # Re-join strictly as Netscape (tabs). Cookie value may contain spaces.
         name = parts[5]
-        value = "\t".join(parts[6:]) if "\t" in ln else " ".join(parts[6:])
-        row = "\t".join(
+        value = "\t".join(parts[6:])
+        domain = parts[0].strip()
+        row_body = "\t".join(
             [
-                parts[0].strip(),
+                domain,
                 parts[1].strip().upper(),
                 parts[2].strip() or "/",
                 parts[3].strip().upper(),
@@ -562,10 +588,12 @@ def validate_netscape_cookies(text: str) -> str:
                 value,
             ]
         )
+        # Preserve HttpOnly marker — yt-dlp / curl expect it.
+        row = f"{_HTTPONLY_PREFIX}{row_body}" if http_only else row_body
         normalized_rows.append(row)
         names.add(name.strip())
-        domain = parts[0].strip().lower()
-        if "youtube.com" in domain or "google.com" in domain:
+        domain_l = domain.lower().lstrip(".")
+        if "youtube.com" in domain_l or "google.com" in domain_l:
             youtubeish += 1
 
     if youtubeish < 1:
