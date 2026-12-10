@@ -232,7 +232,18 @@ def process_approvals() -> int:
     return done
 
 
-def process_once() -> dict[str, Any]:
+def process_once(
+    *,
+    refresh_queue: bool = False,
+    claim_pending: bool = False,
+) -> dict[str, Any]:
+    """
+    One discovery cycle.
+
+    By default this is maintenance-only (expire stale reviews, unstick renders,
+    finish approved Library exports). Feed refresh + claiming new sets only run
+    when explicitly requested — typically Discover → Find new moments.
+    """
     from discovery.candidates import expire_stale_awaiting_review
     from discovery.limiter import claim_next_pending_run
     from discovery.queue import update_queue
@@ -257,15 +268,14 @@ def process_once() -> dict[str, Any]:
     except Exception as exc:
         print(f"  [WARN] stuck render recovery failed: {exc}")
 
-    # Pull new Braindance sets + cancel stale pending runs each cycle so
-    # Discover stays fresh without relying only on an external cron.
-    try:
-        qstats = update_queue(sb)
-        inserted = int(qstats.get("inserted") or 0)
-        if inserted:
-            print(f"  [discovery] enqueued {inserted} new set(s)")
-    except Exception as exc:
-        print(f"  [WARN] discovery queue refresh failed: {exc}")
+    if refresh_queue:
+        try:
+            qstats = update_queue(sb)
+            inserted = int(qstats.get("inserted") or 0)
+            if inserted:
+                print(f"  [discovery] enqueued {inserted} new set(s)")
+        except Exception as exc:
+            print(f"  [WARN] discovery queue refresh failed: {exc}")
 
     try:
         n = process_approvals()
@@ -273,6 +283,14 @@ def process_once() -> dict[str, Any]:
             print(f"  [cycle] approvals={n}")
     except Exception as exc:
         print(f"  [WARN] approval cycle failed: {exc}")
+
+    if not claim_pending:
+        return {
+            "ok": True,
+            "skipped": True,
+            "candidates": [],
+            "maintenance_only": True,
+        }
 
     run = claim_next_pending_run(sb)
     if not run:
@@ -300,10 +318,15 @@ def start_discovery_worker(*, poll_seconds: int | None = None) -> threading.Thre
     _discovery_stop.clear()
 
     def _loop() -> None:
-        print(f"[Discovery] Worker polling every {seconds}s …")
+        print(
+            f"[Discovery] Maintenance worker every {seconds}s "
+            "(approvals / cleanup only — no auto Find-new-moments)"
+        )
         while not _discovery_stop.is_set():
             try:
-                process_once()
+                # Do not pull Braindance or claim pending sets here — that only
+                # runs when the operator clicks Find new moments.
+                process_once(refresh_queue=False, claim_pending=False)
             except Exception as exc:
                 print(f"[Discovery] cycle error: {exc}")
             _discovery_stop.wait(timeout=max(5, int(seconds)))
@@ -336,7 +359,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.once:
-        result = process_once()
+        # CLI one-shot: same as Find new moments (refresh + claim).
+        result = process_once(refresh_queue=True, claim_pending=True)
         if not result.get("ok") and not result.get("skipped"):
             print(f"Failed: {result.get('error')}", file=sys.stderr)
             sys.exit(1)

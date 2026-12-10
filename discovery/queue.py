@@ -284,7 +284,8 @@ def run_cron_cycle(
 
     runs = max(0, int(max_runs))
     for _ in range(runs):
-        outcome = process_once()
+        # Queue already refreshed above; only claim/process pending sets.
+        outcome = process_once(refresh_queue=False, claim_pending=True)
         result["processed"].append(outcome)
         # Stop early when nothing left to claim (still drains approvals once)
         if outcome.get("skipped"):
