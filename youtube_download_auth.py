@@ -303,9 +303,10 @@ def reconnect_instructions() -> dict[str, Any]:
     return {
         "summary": "Upload cookies from a signed-in YouTube account.",
         "steps": [
-            "Open youtube.com and make sure you are signed in.",
-            "Export cookies with a cookies.txt browser extension.",
-            "Paste or upload the file, then Save & test.",
+            "Open an Incognito/Private window and sign into YouTube.",
+            "In that same tab open youtube.com/robots.txt.",
+            "Export with Get cookies.txt LOCALLY, then close Incognito.",
+            "Paste or Add file here, then Save & test.",
         ],
     }
 
@@ -444,19 +445,29 @@ _NETSCAPE_HEADER = (
 )
 
 # Strong proof of a signed-in YouTube / Google session.
-# __Secure-* leftovers alone are not enough (common in visitor dumps).
+# Chrome often exports __Secure-3PAPISID / __Secure-1PSID instead of plain SID/SAPISID.
 _SESSION_COOKIE_NAMES = frozenset(
     {
         "LOGIN_INFO",
         "SID",
-        "SAPISID",
         "HSID",
         "SSID",
         "APISID",
+        "SAPISID",
+        "SIDCC",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
     }
 )
 
 # Common on logged-out / “visitor” exports that still look like YouTube cookies.
+# Do NOT list __Secure-* session cookies here.
 _VISITOR_COOKIE_NAMES = frozenset(
     {
         "VISITOR_INFO1_LIVE",
