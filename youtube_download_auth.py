@@ -51,8 +51,6 @@ _RECONNECT_FIX = (
     "login / cookies.txt fallback), then retry."
 )
 
-_LOGIN_CLI = "python youtube_browser_login.py"
-
 
 def cookies_path() -> Path:
     raw = (os.environ.get("YT_COOKIES_FILE") or "").strip()
@@ -302,35 +300,13 @@ def resolve_preferred_auth_mode() -> AuthMode:
 
 
 def reconnect_instructions() -> dict[str, Any]:
-    profile = browser_profile_path()
-    pot = pot_meta()
     return {
-        "summary": (
-            "Prefer the bgutil PO token provider on the clip host. If that fails, "
-            "sign into YouTube with the dedicated browser profile or cookies.txt. "
-            "Do not expose Chrome remote-debugging ports publicly."
-        ),
+        "summary": "Upload cookies from a signed-in YouTube account.",
         "steps": [
-            "On the clip host, run the bgutil POT HTTP server "
-            "(docker: brainicism/bgutil-ytdlp-pot-provider on 127.0.0.1:4416).",
-            "Install the plugin in the backend venv: pip install -U bgutil-ytdlp-pot-provider",
-            "Set YT_PO_TOKEN=1 and YT_POT_BASE_URL if the server is not on 127.0.0.1:4416.",
-            "Fallback: SSH/VNC into the host and run: " + _LOGIN_CLI,
-            "Complete Google / YouTube sign-in, then Test connection in Studio.",
+            "Open youtube.com and make sure you are signed in.",
+            "Export cookies with a cookies.txt browser extension.",
+            "Paste or upload the file, then Save & test.",
         ],
-        "cli": _LOGIN_CLI,
-        "profile_path": str(profile) if profile else None,
-        "browser": browser_name(),
-        "po_token": {
-            "enabled": pot.get("enabled"),
-            "base_url": pot.get("base_url"),
-            "plugin_installed": pot.get("plugin_installed"),
-        },
-        "note": (
-            "Downloads try PO tokens first, then Studio cookies.txt, then the "
-            "host browser profile. Saving cookies in Studio writes cookies.txt "
-            "on the clip host and that file is tried even if a browser profile exists."
-        ),
     }
 
 
@@ -500,10 +476,8 @@ _VISITOR_COOKIE_NAMES = frozenset(
 )
 
 _VISITOR_DUMP_MESSAGE = (
-    "You're using a visitor dump — this cookies.txt is not a logged-in YouTube "
-    "session (missing LOGIN_INFO / SID / SAPISID). "
-    "Export again while signed into youtube.com (Get cookies.txt LOCALLY), "
-    "then Save & test."
+    "These cookies are not from a signed-in YouTube account. "
+    "Sign into youtube.com, export cookies again, then Save & test."
 )
 
 
@@ -648,25 +622,8 @@ def get_status(*, probe: bool = False) -> dict[str, Any]:
         out["message"] = _VISITOR_DUMP_MESSAGE
     elif not configured_ok:
         out["needs_signin"] = True
-        if pmeta.get("enabled") and not pmeta.get("plugin_installed"):
-            out["message"] = (
-                "PO token plugin missing. On the clip host run: "
-                "pip install -U bgutil-ytdlp-pot-provider"
-            )
-        elif bmeta.get("configured") and not bmeta.get("profile_populated"):
-            out["message"] = (
-                "YouTube browser profile is configured but empty. "
-                f"On the clip host run: {_LOGIN_CLI}"
-            )
-        else:
-            out["message"] = (
-                "YouTube download auth is missing. "
-                "Start the bgutil PO token provider, or reconnect via browser login / cookies.txt."
-            )
-    elif pot_ok and not pmeta.get("reachable"):
         out["message"] = (
-            "PO token plugin is installed but the bgutil server looks unreachable at "
-            f"{pmeta.get('base_url')}. Downloads will fall back to cookies if available."
+            "YouTube download auth is missing. Upload a signed-in cookies.txt."
         )
 
     if probe and not visitor_dump:
@@ -683,14 +640,7 @@ def get_status(*, probe: bool = False) -> dict[str, Any]:
             out["needs_signin"] = False
             used = probe_result.get("auth_mode") or preferred
             out["auth_mode"] = used
-            if used == "po_token":
-                out["message"] = "YouTube download auth looks good (PO tokens)."
-            elif used == "browser":
-                out["message"] = "YouTube download auth looks good (browser profile)."
-            elif used == "cookies_file":
-                out["message"] = "YouTube download auth looks good (cookies.txt)."
-            else:
-                out["message"] = "YouTube download auth looks good."
+            out["message"] = "YouTube download auth looks good."
     return out
 
 
@@ -839,10 +789,8 @@ def probe_download_auth(*, url: str | None = None) -> dict[str, Any]:
 
     if last.get("needs_signin"):
         last["error"] = (
-            "YouTube is asking to sign in / confirm you're not a bot. "
-            "Start the PO token provider or reconnect cookies in Studio "
-            "(browser login on the clip host or cookies.txt fallback).\n\n"
-            + str(last.get("error") or "")
+            "YouTube blocked the download. "
+            "Upload cookies from a signed-in youtube.com session."
         )
     last["attempts"] = attempts
     return last
