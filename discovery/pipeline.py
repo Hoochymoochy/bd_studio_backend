@@ -247,6 +247,16 @@ def process_once() -> dict[str, Any]:
     except Exception as exc:
         print(f"  [WARN] freshness cleanup failed: {exc}")
 
+    try:
+        from discovery.candidates import recover_stuck_renders
+
+        stuck = recover_stuck_renders(sb)
+        recovered = int(stuck.get("recovered") or 0)
+        if recovered:
+            print(f"  [cycle] recovered_stuck_renders={recovered}")
+    except Exception as exc:
+        print(f"  [WARN] stuck render recovery failed: {exc}")
+
     # Pull new Braindance sets + cancel stale pending runs each cycle so
     # Discover stays fresh without relying only on an external cron.
     try:

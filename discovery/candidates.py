@@ -27,6 +27,16 @@ DISCOVERY_CANDIDATE_STATUSES = (
 # Untouched Discover suggestions older than this are auto-declined as expired.
 DEFAULT_REVIEW_MAX_AGE_DAYS = 3
 
+# Library exports stuck in rendering/approved with no finish/fail (worker crash,
+# hung yt-dlp with no subprocess timeout, host restart mid-thread).
+DEFAULT_STUCK_RENDERING_SECONDS = int(
+    os.environ.get("STUCK_RENDERING_SECONDS", "2700") or "2700"
+)
+STUCK_RENDER_ERROR = (
+    "Render stalled — the export worker stopped without finishing. "
+    "Delete this export and retry from Studio."
+)
+
 # Random gap from the last post/schedule (minute precision) to avoid exact cadence.
 MIN_POST_BUFFER_HOURS = float(os.environ.get("POST_BUFFER_MIN_HOURS", "3") or "3")
 MAX_POST_BUFFER_HOURS = float(os.environ.get("POST_BUFFER_MAX_HOURS", "6") or "6")
@@ -160,6 +170,63 @@ def list_candidates(
         .execute()
     )
     return list(result.data or [])
+
+
+def recover_stuck_renders(
+    supabase,
+    *,
+    max_age_seconds: float | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """
+    Mark orphaned Library exports as failed when rendering/approved too long.
+
+    Approve + Studio process-to-library start a daemon thread that sets
+    status=rendering. If that process dies or yt-dlp hangs forever, nothing
+    else claims the row — Library would spin indefinitely with no failure.
+    """
+    age = (
+        DEFAULT_STUCK_RENDERING_SECONDS
+        if max_age_seconds is None
+        else max(60.0, float(max_age_seconds))
+    )
+    anchor = now or datetime.now(timezone.utc)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    else:
+        anchor = anchor.astimezone(timezone.utc)
+    cutoff = anchor - timedelta(seconds=age)
+
+    result = (
+        supabase.table("discovery_candidates")
+        .select("id, status, updated_at, created_at")
+        .in_("status", ["rendering", "approved"])
+        .lt("updated_at", cutoff.isoformat())
+        .limit(50)
+        .execute()
+    )
+    rows = list(result.data or [])
+    recovered = 0
+    for row in rows:
+        cid = str(row.get("id") or "").strip()
+        if not cid:
+            continue
+        try:
+            update_candidate(
+                supabase,
+                cid,
+                status="failed",
+                error_message=STUCK_RENDER_ERROR,
+            )
+            recovered += 1
+            print(
+                f"  [discovery] marked stuck {row.get('status')} candidate "
+                f"{cid[:8]}… as failed (>{int(age)}s)"
+            )
+        except Exception as exc:
+            print(f"  [WARN] failed to recover stuck render {cid}: {exc}")
+
+    return {"checked": len(rows), "recovered": recovered}
 
 
 def expire_stale_awaiting_review(

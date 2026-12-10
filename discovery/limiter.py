@@ -128,17 +128,20 @@ def create_run(supabase, youtube_url: str) -> dict[str, Any]:
     return result.data[0]
 
 
-def claim_next_pending_run(supabase) -> dict[str, Any] | None:
+def claim_next_pending_run(
+    supabase, *, ignore_daily_cap: bool = False
+) -> dict[str, Any] | None:
     """
     Atomically claim the newest pending discovery_runs row (→ processing).
 
     Newest-first keeps GPU time on fresh Braindance uploads instead of an old backlog.
-    Respects the daily active cap. Returns the claimed row, or None if none
-    available / daily cap reached.
+    Respects the daily active cap unless ``ignore_daily_cap`` (operator bulk search).
+    Returns the claimed row, or None if none available / daily cap reached.
     """
-    ok, _reason = can_claim_run(supabase)
-    if not ok:
-        return None
+    if not ignore_daily_cap:
+        ok, _reason = can_claim_run(supabase)
+        if not ok:
+            return None
 
     result = (
         supabase.table("discovery_runs")

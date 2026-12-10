@@ -194,14 +194,15 @@ def cancel_stale_pending_runs(
     now: datetime | None = None,
 ) -> dict[str, int]:
     """
-    Fail pending discovery_runs that are no longer fresh.
+    Fail pending discovery_runs older than DISCOVERY_SET_MAX_AGE_DAYS.
 
-    A pending run is cancelled when:
-      - its youtube_url is not in the current recent feed set, or
-      - the row itself is older than DISCOVERY_SET_MAX_AGE_DAYS
+    Age-only (not feed membership) so YouTube-search enqueues are not wiped
+    by a Braindance refresh. ``recent_urls`` is accepted for call-site compat
+    but ignored.
     """
+    _ = recent_urls  # legacy kwarg; intentionally unused
     days = get_set_max_age_days() if max_age_days is None else max(0.0, float(max_age_days))
-    if days <= 0 and not recent_urls:
+    if days <= 0:
         return {"checked": 0, "cancelled": 0}
 
     anchor = now or datetime.now(timezone.utc)
@@ -209,7 +210,7 @@ def cancel_stale_pending_runs(
         anchor = anchor.replace(tzinfo=timezone.utc)
     else:
         anchor = anchor.astimezone(timezone.utc)
-    cutoff = anchor - timedelta(days=days) if days > 0 else None
+    cutoff = anchor - timedelta(days=days)
 
     result = (
         supabase.table("discovery_runs")
@@ -222,11 +223,8 @@ def cancel_stale_pending_runs(
     stamp = anchor.isoformat()
 
     for row in rows:
-        url = (row.get("youtube_url") or "").strip()
         created = _parse_iso_dt(row.get("created_at"))
-        stale_url = recent_urls is not None and url and url not in recent_urls
-        stale_age = cutoff is not None and (created is None or created < cutoff)
-        if not (stale_url or stale_age):
+        if created is not None and created >= cutoff:
             continue
         (
             supabase.table("discovery_runs")
@@ -246,7 +244,7 @@ def update_queue(supabase, feed_url: str | None = None) -> dict[str, Any]:
     recent, dropped = filter_recent_sets(sets)
     urls = extract_urls(recent)
     stats = enqueue_urls(supabase, urls)
-    cancel_stats = cancel_stale_pending_runs(supabase, recent_urls=set(urls))
+    cancel_stats = cancel_stale_pending_runs(supabase)
     stats["feed_url"] = feed_url or get_dj_set_feed_url()
     stats["feed_total"] = len(sets)
     stats["recent"] = len(recent)
@@ -254,6 +252,117 @@ def update_queue(supabase, feed_url: str | None = None) -> dict[str, Any]:
     stats["max_age_days"] = get_set_max_age_days()
     stats["cancelled_pending"] = cancel_stats["cancelled"]
     return stats
+
+
+def _process_pending_bulk(max_runs: int) -> list[dict[str, Any]]:
+    """Claim and process pending discovery_runs, ignoring the daily active cap."""
+    from db import get_supabase
+    from discovery.limiter import claim_next_pending_run
+    from discovery.pipeline import process_run
+
+    supabase = get_supabase()
+    processed: list[dict[str, Any]] = []
+    runs = max(0, min(int(max_runs), 15))
+    for _ in range(runs):
+        run = claim_next_pending_run(supabase, ignore_daily_cap=True)
+        if run is None:
+            break
+        try:
+            processed.append(process_run(run))
+        except Exception as exc:
+            processed.append(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "run_id": run.get("id"),
+                    "candidates": [],
+                }
+            )
+    return processed
+
+
+def search_enqueue_and_process(
+    supabase,
+    *,
+    query: str,
+    max_results: int = 15,
+    max_age_days: float = 7,
+    process: bool = True,
+    max_runs: int = 8,
+    process_async: bool = True,
+) -> dict[str, Any]:
+    """
+    YouTube search → age filter → enqueue new discovery_runs → optional process.
+
+    Operator bulk path: bypasses the daily claim cap so a search can generate
+    moments across many sets for Discover review. Processing runs in a
+    background thread by default so the HTTP request returns after enqueue.
+    """
+    from discovery.youtube_search import search_youtube_sets
+
+    search = search_youtube_sets(
+        query,
+        max_results=max_results,
+        max_age_days=max_age_days,
+    )
+    urls = [
+        (item.get("url") or "").strip()
+        for item in search.get("sets") or []
+        if (item.get("url") or "").strip()
+    ]
+    queue_stats = enqueue_urls(supabase, urls)
+    queue_stats["query"] = search.get("query")
+    queue_stats["matched"] = search.get("matched")
+    queue_stats["dropped_old"] = search.get("dropped_old")
+    queue_stats["dropped_bad"] = search.get("dropped_bad")
+    queue_stats["max_age_days"] = search.get("max_age_days")
+    queue_stats["titles"] = [
+        {
+            "url": s.get("url"),
+            "title": s.get("title"),
+            "published_at": s.get("published_at"),
+        }
+        for s in (search.get("sets") or [])[:40]
+    ]
+
+    result: dict[str, Any] = {
+        "success": True,
+        "search": search,
+        "queue": queue_stats,
+        "processed": [],
+        "processing_started": False,
+        "processing_async": False,
+        "max_runs": max(0, min(int(max_runs), 15)),
+    }
+    if not process or result["max_runs"] <= 0:
+        return result
+
+    if process_async:
+        import threading
+
+        runs = result["max_runs"]
+
+        def _worker() -> None:
+            print(f"[discovery] bulk search processing up to {runs} run(s)…")
+            try:
+                outcomes = _process_pending_bulk(runs)
+                ok = sum(1 for o in outcomes if o.get("ok"))
+                print(f"[discovery] bulk search done: {ok}/{len(outcomes)} ok")
+            except Exception as exc:
+                print(f"[discovery] bulk search process error: {exc}")
+
+        threading.Thread(
+            target=_worker,
+            daemon=True,
+            name="DiscoverSearchProcess",
+        ).start()
+        result["processing_started"] = True
+        result["processing_async"] = True
+        return result
+
+    result["processed"] = _process_pending_bulk(result["max_runs"])
+    result["processing_started"] = True
+    return result
 
 
 def run_cron_cycle(

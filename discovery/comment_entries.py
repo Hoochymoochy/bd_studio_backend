@@ -529,9 +529,26 @@ def fetch_youtube_comments(
                     }
                 },
             }
-            cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
-            if cookies_file and os.path.isfile(cookies_file):
-                ydl_opts["cookiefile"] = cookies_file
+            try:
+                from youtube_download_auth import (
+                    merge_extractor_args,
+                    pot_meta,
+                    ytdlp_cookie_opts,
+                    ytdlp_po_opts,
+                )
+
+                # Comments still prefer cookies when present; layer PO provider on top.
+                ydl_opts.update(ytdlp_cookie_opts())
+                if pot_meta().get("ready"):
+                    pot_opts = ytdlp_po_opts()
+                    ydl_opts["extractor_args"] = merge_extractor_args(
+                        ydl_opts.get("extractor_args"),
+                        pot_opts.get("extractor_args"),
+                    )
+            except Exception:
+                cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
+                if cookies_file and os.path.isfile(cookies_file):
+                    ydl_opts["cookiefile"] = cookies_file
             if shutil.which("node"):
                 ydl_opts["js_runtimes"] = {"node": {}}
                 ydl_opts["remote_components"] = ["ejs:github"]

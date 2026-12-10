@@ -1218,6 +1218,61 @@ def update_discovery_queue(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/discover/search", tags=["Discovery"])
+def discover_youtube_search(
+    payload: dict[str, Any] | None = Body(default=None),
+    _user: dict[str, Any] = Depends(require_youtube_import_user),
+):
+    """
+    YouTube query → ~week-old filter → enqueue → process moment clips for
+    bulk Discover review (bypasses daily claim cap for this operator action).
+    """
+    from db import get_supabase, is_configured
+    from discovery.queue import search_enqueue_and_process
+
+    if not is_configured():
+        raise HTTPException(status_code=503, detail="Supabase is not configured.")
+
+    body = payload or {}
+    query = str(body.get("query") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required")
+
+    try:
+        max_results = int(body.get("max_results") if body.get("max_results") is not None else 15)
+    except (TypeError, ValueError):
+        max_results = 15
+    try:
+        max_age_days = float(
+            body.get("max_age_days") if body.get("max_age_days") is not None else 7
+        )
+    except (TypeError, ValueError):
+        max_age_days = 7.0
+    try:
+        max_runs = int(body.get("max_runs") if body.get("max_runs") is not None else 5)
+    except (TypeError, ValueError):
+        max_runs = 5
+    process = body.get("process", True)
+    if isinstance(process, str):
+        process = process.strip().lower() not in ("0", "false", "no")
+
+    try:
+        return search_enqueue_and_process(
+            get_supabase(),
+            query=query,
+            max_results=max(1, min(max_results, 40)),
+            max_age_days=max(0.0, max_age_days),
+            process=bool(process),
+            max_runs=max(0, min(max_runs, 15)),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 def _api_public_base() -> str:
     """Public base URL for absolute preview links (Vercel frontend)."""
     return (
@@ -1240,6 +1295,14 @@ def review_list_candidates(
 
     try:
         sb = get_supabase()
+        # Unstick orphaned Library exports even when the discovery poller is off.
+        try:
+            from discovery.candidates import recover_stuck_renders
+
+            recover_stuck_renders(sb)
+        except Exception as exc:
+            print(f"  [WARN] stuck render recovery on list failed: {exc}")
+
         rows = list_candidates(sb, status="awaiting_review", limit=50)
         # Hide ones waiting on caption regen so the deck doesn't show stale captions mid-job
         visible = [
@@ -2412,7 +2475,7 @@ def youtube_download_auth_status(
     _user: dict[str, Any] = Depends(require_youtube_import_user),
 ):
     """
-    Discover download cookies status (yt-dlp bot / sign-in wall).
+    YouTube download auth status (PO tokens preferred, cookies fallback).
     Pass probe=true to run a live format check against YouTube.
     """
     from youtube_download_auth import get_status

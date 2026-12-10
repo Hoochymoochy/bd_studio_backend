@@ -417,14 +417,13 @@ def detect_best_encoder(force_cpu: bool = False, *, preview: bool = False) -> tu
 
 def _ytdlp_bin() -> list[str]:
     """
-    Prefer a standalone yt-dlp binary (newer YouTube fixes often need Py>=3.11),
-    then fall back to `python -m yt_dlp`.
+    Prefer yt-dlp from this project's venv (same interpreter as the app),
+    then YT_DLP_BIN / PATH, then `python -m yt_dlp`.
     """
-    home_bin = os.path.join(os.path.expanduser("~"), "bin", "yt-dlp")
+    venv_bin = os.path.join(os.path.dirname(sys.executable), "yt-dlp")
     candidates = [
         (os.environ.get("YT_DLP_BIN") or "").strip(),
-        home_bin,
-        "/usr/local/bin/yt-dlp",
+        venv_bin,
         shutil.which("yt-dlp") or "",
     ]
     for cand in candidates:
@@ -470,23 +469,27 @@ def download_clip(url: str, start: str, end: str, workdir: str, max_res: str = "
     section = f"*{start}-{end}"
     log_path = os.path.join(workdir, "ytdlp.log")
 
-    base_cmd = [
-        *_ytdlp_bin(),
-        "--no-playlist",
-        "--newline",
-        "--no-color",
-        "--js-runtimes",
-        "deno",
-    ]
-
     # YouTube blocks datacenter IPs ("Sign in to confirm you're not a bot").
-    cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
-    if cookies_file and os.path.isfile(cookies_file):
-        base_cmd.extend(["--cookies", cookies_file])
+    # Prefer PO tokens, then browser profile / cookies.txt (see youtube_download_auth).
+    auth_strategies: list[tuple[str, list[str]]] = []
+    try:
+        from youtube_download_auth import iter_ytdlp_auth_strategies
 
+        auth_strategies = [
+            (name, list(cli_args))
+            for name, cli_args, _opts in iter_ytdlp_auth_strategies()
+        ]
+    except Exception:
+        cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
+        if cookies_file and os.path.isfile(cookies_file):
+            auth_strategies = [("cookies", ["--cookies", cookies_file])]
+        else:
+            auth_strategies = [("none", [])]
+
+    ffmpeg_location_args: list[str] = []
     ffmpeg_path = shutil.which("ffmpeg")
     if ffmpeg_path:
-        base_cmd.extend(["--ffmpeg-location", os.path.dirname(ffmpeg_path)])
+        ffmpeg_location_args = ["--ffmpeg-location", os.path.dirname(ffmpeg_path)]
 
     if audio_only:
         format_selector = "ba[ext=m4a]/ba"
@@ -512,8 +515,21 @@ def download_clip(url: str, start: str, end: str, workdir: str, max_res: str = "
                 except OSError:
                     pass
 
-    def _run_ytdlp(extra, label: str) -> None:
-        full_cmd = [*base_cmd, *extra, "-o", out_template, target_url]
+    def _run_ytdlp(auth_args: list[str], extra, label: str) -> None:
+        full_cmd = [
+            *_ytdlp_bin(),
+            "--no-playlist",
+            "--newline",
+            "--no-color",
+            "--js-runtimes",
+            "deno",
+            *ffmpeg_location_args,
+            *auth_args,
+            *extra,
+            "-o",
+            out_template,
+            target_url,
+        ]
         print(f"Downloading clip ({label}):", " ".join(full_cmd))
         with open(log_path, "w", encoding="utf-8", errors="replace") as logf:
             proc = subprocess.run(
@@ -548,7 +564,7 @@ def download_clip(url: str, start: str, end: str, workdir: str, max_res: str = "
     elif shutil.which("node"):
         js_flags = ["--js-runtimes", "node", "--remote-components", "ejs:github"]
 
-    attempts = [
+    section_attempts = [
         ("section+keyframes", [*js_flags, "-f", format_selector, "--download-sections", section, "--force-keyframes-at-cuts"]),
         ("section", [*js_flags, "-f", format_selector, "--download-sections", section]),
         ("section-simple", [*js_flags, "-f", f"b[height<={max_res}]/b/bv*+ba/b", "--download-sections", section]),
@@ -557,84 +573,91 @@ def download_clip(url: str, start: str, end: str, workdir: str, max_res: str = "
     ]
 
     last_err = None
-    for i, (label, extra) in enumerate(attempts, start=1):
-        try:
-            _clear_raw()
-            _run_ytdlp(extra, label)
-            found = _find_raw()
-            if found:
-                return found
-            last_err = RuntimeError("yt-dlp finished but no raw.* file was produced")
-        except Exception as exc:
-            last_err = exc
-            print(f"  [download] attempt {i}/{len(attempts)} ({label}) failed: {exc}")
+    for auth_name, auth_args in auth_strategies:
+        for i, (label, extra) in enumerate(section_attempts, start=1):
+            attempt_label = f"{auth_name}/{label}"
+            try:
+                _clear_raw()
+                _run_ytdlp(auth_args, extra, attempt_label)
+                found = _find_raw()
+                if found:
+                    return found
+                last_err = RuntimeError("yt-dlp finished but no raw.* file was produced")
+            except Exception as exc:
+                last_err = exc
+                print(
+                    f"  [download] {attempt_label} failed "
+                    f"({i}/{len(section_attempts)} under {auth_name}): {exc}"
+                )
 
     # Final fallback: resolve stream URL(s) and cut with ffmpeg (-ss/-to). Reliable on Windows.
     if not audio_only:
-        try:
-            _clear_raw()
-            print("Downloading clip (ffmpeg-fallback): resolve stream URL + ffmpeg trim")
-            g_cmd = [*_ytdlp_bin(), "--no-playlist", *js_flags]
-            if cookies_file and os.path.isfile(cookies_file):
-                g_cmd.extend(["--cookies", cookies_file])
-            g_cmd.extend(["-f", format_selector, "-g", target_url])
-            g_proc = subprocess.run(
-                g_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            urls = [ln.strip() for ln in (g_proc.stdout or "").splitlines() if ln.strip()]
-            if g_proc.returncode != 0 or not urls:
-                raise RuntimeError(
-                    ((g_proc.stderr or g_proc.stdout or "yt-dlp -g failed").strip())[-800]
+        for auth_name, auth_args in auth_strategies:
+            try:
+                _clear_raw()
+                print(
+                    f"Downloading clip (ffmpeg-fallback/{auth_name}): "
+                    "resolve stream URL + ffmpeg trim"
                 )
+                g_cmd = [*_ytdlp_bin(), "--no-playlist", *js_flags, *auth_args]
+                g_cmd.extend(["-f", format_selector, "-g", target_url])
+                g_proc = subprocess.run(
+                    g_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                urls = [ln.strip() for ln in (g_proc.stdout or "").splitlines() if ln.strip()]
+                if g_proc.returncode != 0 or not urls:
+                    raise RuntimeError(
+                        ((g_proc.stderr or g_proc.stdout or "yt-dlp -g failed").strip())[-800]
+                    )
 
-            out_mp4 = os.path.join(workdir, "raw.mp4")
-            start_sec = _parse_hms(start)
-            end_sec = _parse_hms(end)
-            duration = max(0.1, end_sec - start_sec)
+                out_mp4 = os.path.join(workdir, "raw.mp4")
+                start_sec = _parse_hms(start)
+                end_sec = _parse_hms(end)
+                duration = max(0.1, end_sec - start_sec)
 
-            if len(urls) >= 2:
-                ff = [
-                    "ffmpeg", "-y",
-                    "-ss", str(start_sec),
-                    "-i", urls[0],
-                    "-ss", str(start_sec),
-                    "-i", urls[1],
-                    "-t", str(duration),
-                    "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-shortest",
-                    out_mp4,
-                ]
-            else:
-                ff = [
-                    "ffmpeg", "-y",
-                    "-ss", str(start_sec),
-                    "-i", urls[0],
-                    "-t", str(duration),
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                    "-c:a", "aac", "-b:a", "192k",
-                    out_mp4,
-                ]
-            print("ffmpeg trim:", " ".join(ff[:8]), "…")
-            ff_proc = subprocess.run(
-                ff,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if ff_proc.returncode != 0 or not os.path.isfile(out_mp4):
-                err = (ff_proc.stderr or ff_proc.stdout or "ffmpeg trim failed").strip()
-                raise RuntimeError(err[-800:])
-            return out_mp4
-        except Exception as exc:
-            last_err = exc
-            print(f"  [download] ffmpeg-fallback failed: {exc}")
+                if len(urls) >= 2:
+                    ff = [
+                        "ffmpeg", "-y",
+                        "-ss", str(start_sec),
+                        "-i", urls[0],
+                        "-ss", str(start_sec),
+                        "-i", urls[1],
+                        "-t", str(duration),
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                        "-c:a", "aac", "-b:a", "192k",
+                        "-shortest",
+                        out_mp4,
+                    ]
+                else:
+                    ff = [
+                        "ffmpeg", "-y",
+                        "-ss", str(start_sec),
+                        "-i", urls[0],
+                        "-t", str(duration),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                        "-c:a", "aac", "-b:a", "192k",
+                        out_mp4,
+                    ]
+                print("ffmpeg trim:", " ".join(ff[:8]), "…")
+                ff_proc = subprocess.run(
+                    ff,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if ff_proc.returncode != 0 or not os.path.isfile(out_mp4):
+                    err = (ff_proc.stderr or ff_proc.stdout or "ffmpeg trim failed").strip()
+                    raise RuntimeError(err[-800:])
+                return out_mp4
+            except Exception as exc:
+                last_err = exc
+                print(f"  [download] ffmpeg-fallback/{auth_name} failed: {exc}")
 
     raise RuntimeError(str(last_err) if last_err else "Download failed")
 

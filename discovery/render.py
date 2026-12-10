@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,19 +11,31 @@ from typing import Any
 
 from discovery.paths import generate_clips_dir
 
+# Hard ceiling so hung yt-dlp / ffmpeg cannot leave Library in "rendering" forever.
+_RENDER_SUBPROCESS_TIMEOUT = int(
+    os.environ.get("RENDER_SUBPROCESS_TIMEOUT_SECONDS", "1800") or "1800"
+)
+
 
 def _run_main_py(args: list[str]) -> None:
     root = generate_clips_dir()
     cmd = [sys.executable, str(root / "main.py"), *args]
     print("  [render]", " ".join(cmd))
-    proc = subprocess.run(
-        cmd,
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(120, _RENDER_SUBPROCESS_TIMEOUT),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Render timed out after {_RENDER_SUBPROCESS_TIMEOUT}s "
+            "(YouTube download or encode hung)."
+        ) from exc
     if proc.stdout:
         print(proc.stdout[-4000:])
     if proc.returncode != 0:

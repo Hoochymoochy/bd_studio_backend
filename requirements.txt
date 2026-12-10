@@ -1,4 +1,7 @@
-yt-dlp
+# YouTube download auth needs Python >=3.11 so yt-dlp can be 2026.11.23+
+# (n-challenge / SABR fixes). Prefer: pip install -U "yt-dlp[default]"
+yt-dlp[default]>=2026.11.23
+bgutil-ytdlp-pot-provider>=1.2.2
 google-api-python-client
 google-auth
 google-auth-oauthlib
