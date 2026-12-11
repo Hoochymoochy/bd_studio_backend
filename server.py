@@ -2191,15 +2191,29 @@ def get_template_entry(
     template_id: str,
     x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
 ):
-    from templates.loader import assert_template_access, get_template
+    from templates.loader import (
+        assert_template_access,
+        claim_template_if_unowned,
+        get_template,
+        heal_bound_project_from_layout,
+    )
 
-    row = get_template(template_id)
+    row = get_template(template_id, include_layout=True)
     if not row:
         raise HTTPException(status_code=404, detail="Template not found")
+    oid = _request_owner_id(None, x_braindance_owner_id)
     try:
-        assert_template_access(row, _request_owner_id(None, x_braindance_owner_id))
+        assert_template_access(row, oid)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e)) from e
+    if not str(row.get("owner_id") or "").strip() and oid:
+        claimed = claim_template_if_unowned(template_id, oid)
+        if claimed:
+            row = claimed
+    try:
+        heal_bound_project_from_layout(row)
+    except Exception as exc:
+        print(f"  [templates] project layout heal skipped: {exc}")
     return {"success": True, "template": row}
 
 
@@ -2209,7 +2223,12 @@ def patch_template_entry(
     payload: dict[str, Any] | None = Body(default=None),
     x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
 ):
-    from templates.loader import assert_template_access, get_template, update_template
+    from templates.loader import (
+        assert_template_access,
+        claim_template_if_unowned,
+        get_template,
+        update_template,
+    )
 
     row = get_template(template_id)
     if not row:
@@ -2219,6 +2238,8 @@ def patch_template_entry(
         assert_template_access(row, oid)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e)) from e
+    if not str(row.get("owner_id") or "").strip() and oid:
+        claim_template_if_unowned(template_id, oid)
     body = payload or {}
     try:
         caption_prompt_arg: str | None = None
@@ -2229,13 +2250,17 @@ def patch_template_entry(
                 else body.get("custom_prompt")
                 or ""
             )
+        # Auto-claim orphans on edit so caption/layout saves stick to this creator.
+        owner_arg = body["owner_id"] if "owner_id" in body else None
+        if owner_arg is None and oid and not str(row.get("owner_id") or "").strip():
+            owner_arg = oid
         row = update_template(
             template_id,
             name=body["name"] if "name" in body else None,
             project_id=body["project_id"] if "project_id" in body else None,
             active=body["active"] if "active" in body else None,
             caption_prompt=caption_prompt_arg,
-            owner_id=body["owner_id"] if "owner_id" in body else None,
+            owner_id=owner_arg,
         )
         return {"success": True, "template": row}
     except Exception as e:

@@ -2,12 +2,43 @@
   "id": "2ef132ffb716",
   "name": "Hype caption",
   "project_id": "85a64378873f4d4b8a8b562de581bb71",
-  "owner_id": null,
+  "owner_id": "c151773c-078e-441b-8aae-9dcf2c97b642",
   "active": true,
-  "caption_prompt": "Write one short on-screen hook for a 10–15s DJ drop reaction clip.\n\nStyle:\n- Sound like a hyped fan in the comments, not a brand\n- 3–8 words max, lowercase is fine\n- Punchy reaction energy like \"this transition is crazy\" / \"the drop just hit\" / \"nobody was ready\"\n- No hashtags, no emojis, no quotes\n\nUse the set vibe from {title} and the fan energy from {comment}.\nIf nearby reactions help, pull from {comments} — don't list them.\n\nOutput ONLY the hook line.",
+  "caption_prompt": "Write one short on-screen hook for a 10\u201315s DJ drop reaction clip.\n\nStyle:\n- Sound like a hyped fan in the comments, not a brand\n- 3\u20138 words max, lowercase is fine\n- Punchy reaction energy like \"this transition is crazy\" / \"the drop just hit\" / \"nobody was ready\"\n- No hashtags, no emojis, no quotes\n\nUse the set vibe from {title} and the fan energy from {comment}.\nIf nearby reactions help, pull from {comments} \u2014 don't list them.\n\nOutput ONLY the hook line.",
   "has_bumper": false,
   "intro_bytes": 0,
   "intro_storage_path": null,
   "created_at": "2026-11-21T08:00:11.42143+00:00",
-  "updated_at": "2026-11-25T00:21:27.410588+00:00"
+  "updated_at": "2026-12-11T22:34:12.206042+00:00",
+  "layout": {
+    "name": "Hype caption",
+    "assets": [],
+    "timeline": {
+      "clips": [
+        {
+          "id": "clip_oid03iko",
+          "lane": 0,
+          "start": 0,
+          "assetId": "template-dynamic-clip",
+          "inPoint": 0,
+          "outPoint": 30
+        }
+      ],
+      "captions": [
+        {
+          "id": "cap_w1qjsk9d",
+          "text": "THIS DROP HITS DIFFERENT",
+          "start": 0,
+          "duration": 9.966666412353515
+        }
+      ],
+      "hookFont": "verdana",
+      "hookStyle": "minimal",
+      "hookTextY": 15,
+      "laneCount": 2,
+      "hookFontSize": 16,
+      "audioLaneCount": 1
+    },
+    "snapshotted_at": "2026-11-26T18:00:48.421177+00:00"
+  }
 }

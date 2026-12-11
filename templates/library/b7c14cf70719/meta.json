@@ -2,10 +2,69 @@
   "id": "b7c14cf70719",
   "name": "Random button intro",
   "project_id": "581ae67279fa4ae2b492b782002d91b0",
+  "owner_id": "c151773c-078e-441b-8aae-9dcf2c97b642",
   "active": true,
-  "updated_at": "2026-11-25T00:21:28.862536+00:00",
-  "created_at": "2026-11-20T00:21:40.305067+00:00",
+  "caption_prompt": null,
   "has_bumper": true,
   "intro_bytes": 928279,
-  "intro_storage_path": "templates/b7c14cf70719/intro.mp4"
+  "intro_storage_path": "templates/b7c14cf70719/intro.mp4",
+  "created_at": "2026-11-20T00:21:40.305067+00:00",
+  "updated_at": "2026-12-11T22:34:19.665647+00:00",
+  "layout": {
+    "name": "Random button intro",
+    "assets": [
+      {
+        "id": "0d566dce8140",
+        "kind": "video",
+        "name": "Intro bumper",
+        "duration": 3.3535,
+        "filename": "0d566dce8140.mp4",
+        "templateSlot": null
+      },
+      {
+        "id": "ab7b3c3e1292",
+        "kind": "audio",
+        "name": "Dynamic_clip.mp3",
+        "duration": 29.994667,
+        "filename": "ab7b3c3e1292.mp3",
+        "templateSlot": "dynamic_clip"
+      }
+    ],
+    "timeline": {
+      "clips": [
+        {
+          "id": "clip_24v9sodz",
+          "lane": 0,
+          "start": 0,
+          "assetId": "template-dynamic-clip",
+          "inPoint": 0,
+          "outPoint": 30
+        },
+        {
+          "id": "clip_dygsglqg",
+          "lane": 100,
+          "start": 0,
+          "assetId": "ab7b3c3e1292",
+          "inPoint": 0,
+          "outPoint": 29.994667
+        },
+        {
+          "id": "clip_bxic9m7s",
+          "lane": 1,
+          "start": 0,
+          "assetId": "0d566dce8140",
+          "inPoint": 0,
+          "outPoint": 3.3535
+        }
+      ],
+      "captions": [],
+      "hookFont": "impact",
+      "hookStyle": "stroke",
+      "hookTextY": 15,
+      "laneCount": 2,
+      "hookFontSize": 12,
+      "audioLaneCount": 1
+    },
+    "snapshotted_at": "2026-11-26T17:59:28.179273+00:00"
+  }
 }

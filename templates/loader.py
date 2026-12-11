@@ -173,7 +173,40 @@ def _write_meta(template_id: str, meta: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _public_template(meta: dict[str, Any]) -> dict[str, Any]:
+def _merge_template_meta(
+    disk_meta: dict[str, Any] | None, db_meta: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Merge disk cache + DB row. Disk wins for local edits; DB fills null owner/layout."""
+    if not disk_meta and not db_meta:
+        return None
+    if not disk_meta:
+        return dict(db_meta or {})
+    if not db_meta:
+        return dict(disk_meta)
+    merged = dict(db_meta)
+    merged.update(disk_meta)
+    # Disk `"owner_id": null` must not wipe a real DB owner (legacy orphans).
+    if not str(merged.get("owner_id") or "").strip() and db_meta.get("owner_id"):
+        merged["owner_id"] = db_meta["owner_id"]
+    if db_meta.get("has_bumper") and not merged.get("has_bumper"):
+        merged["has_bumper"] = True
+        merged["intro_bytes"] = db_meta.get("intro_bytes") or 0
+        merged["intro_storage_path"] = db_meta.get("intro_storage_path")
+    if isinstance(db_meta.get("layout"), dict) and not isinstance(
+        merged.get("layout"), dict
+    ):
+        merged["layout"] = db_meta["layout"]
+    # Prefer non-empty caption prompt from either side.
+    if not str(merged.get("caption_prompt") or "").strip() and db_meta.get(
+        "caption_prompt"
+    ):
+        merged["caption_prompt"] = db_meta["caption_prompt"]
+    return merged
+
+
+def _public_template(
+    meta: dict[str, Any], *, include_layout: bool = False
+) -> dict[str, Any]:
     tid = str(meta.get("id") or "")
     intro = template_intro_path(tid)
     project_id = str(meta.get("project_id") or "").strip() or None
@@ -201,8 +234,11 @@ def _public_template(meta: dict[str, Any]) -> dict[str, Any]:
         "created_at": meta.get("created_at"),
         "updated_at": meta.get("updated_at"),
     }
-    if isinstance(meta.get("layout"), dict):
+    layout = meta.get("layout")
+    if isinstance(layout, dict):
         out["has_layout"] = True
+        if include_layout:
+            out["layout"] = layout
     return out
 
 
@@ -282,17 +318,7 @@ def list_templates() -> list[dict[str, Any]]:
                 except Exception as exc:
                     print(f"  [templates] hydrate {tid}: {exc}")
             # Prefer freshest disk meta when present (local edits), else DB row.
-            merged = disk_meta or meta
-            if disk_meta and meta:
-                merged = dict(meta)
-                merged.update(disk_meta)
-                # DB bumper flags win when disk cache was wiped.
-                if meta.get("has_bumper") and not merged.get("has_bumper"):
-                    merged["has_bumper"] = True
-                    merged["intro_bytes"] = meta.get("intro_bytes") or 0
-                    merged["intro_storage_path"] = meta.get("intro_storage_path")
-                if isinstance(meta.get("layout"), dict) and "layout" not in merged:
-                    merged["layout"] = meta["layout"]
+            merged = _merge_template_meta(disk_meta, meta) or meta
             by_id[tid] = _public_template(merged)
             # Push any disk-only fields back so DB stays current.
             if disk_meta and (
@@ -332,29 +358,56 @@ def list_templates() -> list[dict[str, Any]]:
     return rows
 
 
-def get_template(template_id: str) -> dict[str, Any] | None:
+def get_template(
+    template_id: str, *, include_layout: bool = False
+) -> dict[str, Any] | None:
     migrate_legacy_template()
     tid = _safe_id(template_id)
-    meta = _read_meta(template_meta_path(tid))
-    if not meta:
-        try:
-            from cloud_store import hydrate_template_to_disk
+    disk_meta = _read_meta(template_meta_path(tid))
+    db_meta: dict[str, Any] | None = None
+    try:
+        from cloud_store import fetch_template_meta
 
-            meta = hydrate_template_to_disk(tid, template_dir(tid))
-        except Exception as exc:
-            print(f"  [templates] cloud hydrate failed: {exc}")
-            meta = None
-    if not meta:
+        db_meta = fetch_template_meta(tid)
+    except Exception:
         try:
             from cloud_store import fetch_template_db
 
-            meta = fetch_template_db(tid)
+            db_meta = fetch_template_db(tid)
         except Exception as exc:
             print(f"  [templates] db fetch failed: {exc}")
-            meta = None
+            db_meta = None
+    if not disk_meta:
+        try:
+            from cloud_store import hydrate_template_to_disk
+
+            disk_meta = hydrate_template_to_disk(tid, template_dir(tid))
+        except Exception as exc:
+            print(f"  [templates] cloud hydrate failed: {exc}")
+            disk_meta = None
+    meta = _merge_template_meta(disk_meta, db_meta)
     if not meta:
         return None
-    return _public_template(meta)
+    # Heal disk cache when it was orphaned / missing layout so later reads stay correct.
+    if disk_meta and (
+        (
+            not str(disk_meta.get("owner_id") or "").strip()
+            and str(meta.get("owner_id") or "").strip()
+        )
+        or (
+            not isinstance(disk_meta.get("layout"), dict)
+            and isinstance(meta.get("layout"), dict)
+        )
+        or (
+            not str(disk_meta.get("caption_prompt") or "").strip()
+            and str(meta.get("caption_prompt") or "").strip()
+        )
+    ):
+        try:
+            _write_meta(tid, meta)
+        except Exception as exc:
+            print(f"  [templates] disk heal failed: {exc}")
+    return _public_template(meta, include_layout=include_layout)
 
 
 def ensure_template(
@@ -416,10 +469,78 @@ def assert_template_access(template: dict[str, Any], owner_id: str | None) -> No
     if not owner_id:
         raise PermissionError("Sign in to access templates")
     existing = str(template.get("owner_id") or "").strip()
+    # Orphans (legacy templates with no owner) can be claimed by a signed-in creator.
     if not existing:
-        raise PermissionError("Template has no owner")
+        return
     if existing != str(owner_id).strip():
         raise PermissionError("Template belongs to another creator")
+
+
+def claim_template_if_unowned(
+    template_id: str, owner_id: str | None
+) -> dict[str, Any] | None:
+    """Persist owner_id onto an orphan template so gallery isolation stays consistent."""
+    oid = (owner_id or "").strip()
+    if not oid:
+        return None
+    row = get_template(template_id, include_layout=True)
+    if not row:
+        return None
+    if str(row.get("owner_id") or "").strip():
+        return row
+    return update_template(template_id, owner_id=oid)
+
+
+def heal_bound_project_from_layout(template: dict[str, Any]) -> bool:
+    """If the bound editor project timeline is empty, restore clips from meta.layout."""
+    pid = str(template.get("project_id") or "").strip()
+    layout = template.get("layout")
+    if not pid or not isinstance(layout, dict):
+        # Public row may omit layout — re-read with it.
+        full = get_template(str(template.get("id") or ""), include_layout=True)
+        if not full:
+            return False
+        pid = str(full.get("project_id") or "").strip()
+        layout = full.get("layout")
+        if not pid or not isinstance(layout, dict):
+            return False
+    layout_tl = layout.get("timeline") if isinstance(layout.get("timeline"), dict) else {}
+    layout_clips = layout_tl.get("clips") if isinstance(layout_tl.get("clips"), list) else []
+    layout_captions = (
+        layout_tl.get("captions") if isinstance(layout_tl.get("captions"), list) else []
+    )
+    if not layout_clips and not layout_captions:
+        return False
+    try:
+        from projects_store import load_project, update_project
+
+        project = load_project(pid)
+    except Exception as exc:
+        print(f"  [templates] layout heal load failed: {exc}")
+        return False
+    tl = project.get("timeline") if isinstance(project.get("timeline"), dict) else {}
+    existing_clips = tl.get("clips") if isinstance(tl.get("clips"), list) else []
+    existing_captions = tl.get("captions") if isinstance(tl.get("captions"), list) else []
+    if existing_clips or existing_captions:
+        return False
+    healed = {
+        "laneCount": layout_tl.get("laneCount") or tl.get("laneCount") or 2,
+        "audioLaneCount": layout_tl.get("audioLaneCount")
+        or tl.get("audioLaneCount")
+        or 1,
+        "clips": layout_clips,
+        "captions": layout_captions,
+        "hookFont": layout_tl.get("hookFont"),
+        "hookStyle": layout_tl.get("hookStyle"),
+        "hookFontSize": layout_tl.get("hookFontSize"),
+        "hookTextY": layout_tl.get("hookTextY"),
+    }
+    try:
+        update_project(pid, {"timeline": healed})
+        return True
+    except Exception as exc:
+        print(f"  [templates] layout heal save failed: {exc}")
+        return False
 
 
 def snapshot_layout_from_project(project_id: str | None) -> dict[str, Any] | None:
