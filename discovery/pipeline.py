@@ -141,11 +141,30 @@ def process_run(run: dict[str, Any]) -> dict[str, Any]:
     sb = get_supabase()
     ready: list[dict[str, Any]] = []
     errors: list[str] = []
+    skipped_duplicates = 0
     api_base = _api_public_base()
 
     for entry in entries:
         start = entry.get("entry_timestamp") or "00:00:00"
         end = entry.get("end_timestamp") or start
+
+        # One moment = one candidate: skip windows already in Discover, rendering,
+        # or in Library (e.g. made from Studio, or found by an earlier run).
+        try:
+            from discovery.candidates import find_matching_candidates
+
+            if find_matching_candidates(
+                sb,
+                youtube_url=youtube_url,
+                start_time=start,
+                end_time=end,
+            ):
+                print(f"  [skip] moment {start} already exists for {youtube_url}")
+                skipped_duplicates += 1
+                continue
+        except Exception as exc:
+            print(f"  [WARN] duplicate moment check failed: {exc}")
+
         caption, hook_archetype = _caption_for_entry(entry, video_title)
         stem = f"{_safe_stem(video_title)}_{_safe_stem(start, fallback='t')}"
         segment_path = segments_dir / f"{stem}_{uuid.uuid4().hex[:8]}_segment.mp4"
@@ -208,6 +227,11 @@ def process_run(run: dict[str, Any]) -> dict[str, Any]:
             review_url = f"{review_url}/"
         notify_review_ready(count=len(ready), review_url=review_url, youtube_url=youtube_url)
         return {"ok": True, "candidates": ready, "errors": errors}
+
+    if skipped_duplicates and not errors:
+        # Every moment was already known — nothing new, but the run itself worked.
+        mark_run_success(sb, run_id)
+        return {"ok": True, "candidates": [], "errors": [], "skipped_duplicates": skipped_duplicates}
 
     mark_run_failed(sb, run_id)
     return {"ok": False, "error": "; ".join(errors) or "all previews failed", "candidates": []}

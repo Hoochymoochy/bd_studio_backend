@@ -151,6 +151,159 @@ def insert_candidate(
     return result.data[0]
 
 
+# Statuses that mean "this moment is already being / has been turned into a clip".
+# Discover must never offer these moments again.
+LIBRARY_MOMENT_STATUSES = ("approved", "rendering", "queued")
+# Anything that still occupies a slot for its moment (review deck or Library).
+ACTIVE_MOMENT_STATUSES = ("previewing", "awaiting_review", *LIBRARY_MOMENT_STATUSES)
+
+DUPLICATE_DECLINE_REASON = "duplicate"
+DUPLICATE_MOMENT_MESSAGE = (
+    "This moment is already rendering or in Library — "
+    "removed the duplicate from Discover."
+)
+
+# Two windows on the same video are "the same moment" when their starts are this
+# close, or when they overlap by at least half of the shorter window.
+_MOMENT_START_TOLERANCE_SEC = 5.0
+_MOMENT_MIN_OVERLAP_RATIO = 0.5
+_MOMENT_DEFAULT_LENGTH_SEC = 30.0
+
+
+def moment_video_id(youtube_url: str | None) -> str | None:
+    from discovery.youtube_meta import extract_youtube_video_id
+
+    return extract_youtube_video_id(youtube_url)
+
+
+def _moment_window(start: Any, end: Any) -> tuple[float, float] | None:
+    from discovery.youtube_meta import parse_timestamp_seconds
+
+    s = parse_timestamp_seconds(start)
+    if s is None:
+        return None
+    e = parse_timestamp_seconds(end)
+    if e is None or e <= s:
+        e = s + _MOMENT_DEFAULT_LENGTH_SEC
+    return float(s), float(e)
+
+
+def moments_match(
+    a_start: Any,
+    a_end: Any,
+    b_start: Any,
+    b_end: Any,
+) -> bool:
+    """True when two timestamp windows (same video) describe the same moment."""
+    a = _moment_window(a_start, a_end)
+    b = _moment_window(b_start, b_end)
+    if a is None or b is None:
+        return False
+    if abs(a[0] - b[0]) <= _MOMENT_START_TOLERANCE_SEC:
+        return True
+    overlap = min(a[1], b[1]) - max(a[0], b[0])
+    if overlap <= 0:
+        return False
+    shorter = min(a[1] - a[0], b[1] - b[0])
+    return shorter > 0 and overlap >= shorter * _MOMENT_MIN_OVERLAP_RATIO
+
+
+def _row_matches_moment(
+    row: dict[str, Any],
+    *,
+    video_id: str,
+    start: Any,
+    end: Any,
+) -> bool:
+    if moment_video_id(row.get("youtube_url")) != video_id:
+        return False
+    return moments_match(start, end, row.get("start_time"), row.get("end_time"))
+
+
+def find_matching_candidates(
+    supabase,
+    *,
+    youtube_url: str,
+    start_time: Any,
+    end_time: Any,
+    statuses: tuple[str, ...] | list[str] = ACTIVE_MOMENT_STATUSES,
+    exclude_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Existing candidates for the same video + moment window, newest first.
+
+    Used by Discover, Studio process-to-library, approve, and the discovery
+    pipeline so one moment maps to exactly one candidate/clip.
+    """
+    vid = moment_video_id(youtube_url)
+    if not vid:
+        return []
+    result = (
+        supabase.table("discovery_candidates")
+        .select("*")
+        .ilike("youtube_url", f"%{vid}%")
+        .in_("status", list(statuses))
+        .order("created_at", desc=True)
+        .limit(200)
+        .execute()
+    )
+    out: list[dict[str, Any]] = []
+    for row in result.data or []:
+        if exclude_id and str(row.get("id")) == str(exclude_id):
+            continue
+        if _row_matches_moment(row, video_id=vid, start=start_time, end=end_time):
+            out.append(row)
+    return out
+
+
+def split_duplicate_review_rows(
+    supabase,
+    review_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Drop Discover rows whose moment is already in Library / rendering, and
+    collapse duplicate rows for the same moment (rows are newest first, so the
+    newest survives). Returns (visible, duplicates).
+    """
+    if not review_rows:
+        return [], []
+
+    library_rows = list_candidates(
+        supabase, status=list(LIBRARY_MOMENT_STATUSES), limit=200
+    )
+    library_index: dict[str, list[dict[str, Any]]] = {}
+    for row in library_rows:
+        vid = moment_video_id(row.get("youtube_url"))
+        if vid:
+            library_index.setdefault(vid, []).append(row)
+
+    visible: list[dict[str, Any]] = []
+    duplicates: list[dict[str, Any]] = []
+    kept_by_video: dict[str, list[dict[str, Any]]] = {}
+
+    for row in review_rows:
+        vid = moment_video_id(row.get("youtube_url"))
+        if not vid:
+            visible.append(row)
+            continue
+        start, end = row.get("start_time"), row.get("end_time")
+        in_library = any(
+            moments_match(start, end, o.get("start_time"), o.get("end_time"))
+            for o in library_index.get(vid, [])
+        )
+        already_kept = any(
+            moments_match(start, end, o.get("start_time"), o.get("end_time"))
+            for o in kept_by_video.get(vid, [])
+        )
+        if in_library or already_kept:
+            duplicates.append(row)
+            continue
+        visible.append(row)
+        kept_by_video.setdefault(vid, []).append(row)
+
+    return visible, duplicates
+
+
 def list_candidates(
     supabase,
     *,

@@ -85,18 +85,28 @@ def publish_video_file(
     if force in PRIVACY_MAP:
         privacy_status = PRIVACY_MAP[force]
 
-    hook = (title or "").strip() or "Braindance clip"
-    if "#shorts" not in hook.lower():
-        yt_title = f"{hook} #Shorts"
+    from publish_copy import YOUTUBE_HASHTAG_LIMIT, append_hashtags, normalize_hashtags
+
+    hashtag_list = normalize_hashtags(tags)
+    clean_title = (title or "").strip() or "Braindance clip"
+    if "#shorts" in clean_title.lower():
+        yt_title = clean_title[:100]
     else:
-        yt_title = hook
-    yt_title = yt_title[:100]
+        suffix = " #Shorts"
+        yt_title = f"{clean_title[: 100 - len(suffix)].rstrip()}{suffix}"
 
     desc = (description or "").strip()
+    # Hashtags live in the description (the first 3 also surface above the title).
+    desc = append_hashtags(
+        desc, hashtag_list, limit=YOUTUBE_HASHTAG_LIMIT, block=True
+    )
     if "#shorts" not in desc.lower():
-        desc = f"{desc}\n\n#Shorts".strip() if desc else "#Shorts"
+        desc = f"{desc}\n#Shorts".strip() if desc else "#Shorts"
 
-    tag_list = [t.lstrip("#") for t in (tags or ["Shorts", "DJ", "ElectronicMusic"]) if t]
+    tag_list: list[str] = []
+    for t in [*hashtag_list, "Shorts"]:
+        if t.lower() not in {x.lower() for x in tag_list}:
+            tag_list.append(t)
 
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
@@ -144,4 +154,5 @@ def publish_video_file(
         "privacy_status": privacy_status,
         "display_name": secrets.get("display_name"),
         "title": yt_title,
+        "description": desc,
     }

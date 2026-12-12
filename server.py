@@ -311,7 +311,13 @@ def api_tiktok_publish(
             detail=f"Rendered video not found for clip {clip_id}",
         )
 
+    from publish_copy import TIKTOK_HASHTAG_LIMIT, append_hashtags, normalize_hashtags
+
+    # TikTok's "title" is the caption; hashtags are appended to it.
     title = str(body.get("caption") or body.get("title") or "").strip()
+    title = append_hashtags(
+        title, normalize_hashtags(body.get("hashtags")), limit=TIKTOK_HASHTAG_LIMIT
+    )
     privacy = str(body.get("privacy") or "private").strip() or "private"
 
     try:
@@ -339,6 +345,7 @@ def api_tiktok_publish(
 async def api_tiktok_publish_upload(
     file: UploadFile = File(...),
     caption: str = Form(default=""),
+    hashtags: str = Form(default=""),
     privacy: str = Form(default="private"),
     authorization: Optional[str] = Header(default=None),
     x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
@@ -383,10 +390,16 @@ async def api_tiktok_publish_upload(
         with tempfile.NamedTemporaryFile(prefix="tiktok_pub_", suffix=suffix, delete=False) as tmp:
             tmp.write(raw)
             tmp_path = Path(tmp.name)
+        from publish_copy import TIKTOK_HASHTAG_LIMIT, append_hashtags, normalize_hashtags
+
         result = publish_video_file(
             oid,
             tmp_path,
-            title=(caption or "").strip() or "Braindance clip",
+            title=append_hashtags(
+                (caption or "").strip() or "Braindance clip",
+                normalize_hashtags(hashtags),
+                limit=TIKTOK_HASHTAG_LIMIT,
+            ),
             privacy=(privacy or "private").strip() or "private",
         )
     except Exception as e:
@@ -536,9 +549,15 @@ def api_youtube_publish(
             detail=f"Rendered video not found for clip {clip_id}",
         )
 
-    title = str(body.get("caption") or body.get("title") or "").strip()
-    description = str(body.get("description") or body.get("caption") or title).strip()
+    # YouTube title is its own field now — it no longer falls back to the hook
+    # unless the caller sent nothing else.
+    title = str(body.get("title") or body.get("caption") or "").strip()
+    description = str(body.get("description") or "").strip()
+    if not description and not body.get("title"):
+        description = str(body.get("caption") or "").strip()
     privacy = str(body.get("privacy") or "public").strip() or "public"
+
+    from publish_copy import normalize_hashtags
 
     try:
         result = publish_video_file(
@@ -547,6 +566,7 @@ def api_youtube_publish(
             title=title,
             description=description,
             privacy=privacy,
+            tags=normalize_hashtags(body.get("hashtags")),
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -557,6 +577,35 @@ def api_youtube_publish(
         "variant": variant or "default",
         **result,
     }
+
+
+@app.post("/api/creator-connections/publish-copy", tags=["Publishing"])
+def api_publish_copy(
+    payload: dict[str, Any] | None = Body(default=None),
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """
+    Generate YouTube title/description, TikTok caption and hashtags for a clip.
+
+    The hook (on-video text) is passed as context only; the generated copy is
+    deliberately separate from it.
+    """
+    from publish_copy import generate_publish_copy
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to generate publish copy.")
+
+    body = payload or {}
+    comments_raw = body.get("comments") or []
+    if not isinstance(comments_raw, list):
+        comments_raw = []
+    result = generate_publish_copy(
+        hook=str(body.get("hook") or body.get("caption") or ""),
+        set_title=str(body.get("set_title") or body.get("title") or ""),
+        comments=[str(c) for c in comments_raw],
+    )
+    return result
 
 
 CHUNK_SIZE = 1024 * 1024  # 1MB chunk size for video streaming
@@ -1254,6 +1303,29 @@ def review_list_candidates(
             r for r in rows
             if (r.get("decline_reason") or "") != "caption_bad_pending"
         ]
+        # One moment = one row: hide (and retire) anything already rendering / in
+        # Library, and collapse duplicate suggestions for the same moment.
+        try:
+            from discovery.candidates import (
+                DUPLICATE_DECLINE_REASON,
+                split_duplicate_review_rows,
+                update_candidate,
+            )
+
+            visible, dupes = split_duplicate_review_rows(sb, visible)
+            for dup in dupes:
+                try:
+                    update_candidate(
+                        sb,
+                        str(dup.get("id")),
+                        status="rejected_clip",
+                        decline_reason=DUPLICATE_DECLINE_REASON,
+                    )
+                except Exception as exc:
+                    print(f"  [WARN] failed to retire duplicate {dup.get('id')}: {exc}")
+        except Exception as exc:
+            print(f"  [WARN] duplicate moment filtering failed: {exc}")
+
         ready_rows = list_candidates(
             sb,
             status=["queued", "rendering", "approved", "failed"],
@@ -1803,7 +1875,73 @@ def studio_process_to_library(
     render_ids: list[str] = []
     failures: list[str] = []
 
+    from discovery.candidates import (
+        LIBRARY_MOMENT_STATUSES,
+        find_matching_candidates,
+        update_candidate,
+    )
+
+    duplicates = 0
+    seen_in_request: list[tuple[str, str]] = []
+
     for moment in moments:
+        # One moment = one candidate. Reuse the Discover row if it exists, and
+        # never re-render something that's already rendering / in Library.
+        try:
+            from discovery.candidates import moments_match
+
+            if any(
+                moments_match(moment["start"], moment["end"], s, e)
+                for s, e in seen_in_request
+            ):
+                duplicates += 1
+                continue
+            existing = find_matching_candidates(
+                sb,
+                youtube_url=url,
+                start_time=moment["start"],
+                end_time=moment["end"],
+                statuses=("awaiting_review", *LIBRARY_MOMENT_STATUSES),
+            )
+        except Exception as exc:
+            print(f"  [WARN] studio duplicate check failed: {exc}")
+            existing = []
+        seen_in_request.append((moment["start"], moment["end"]))
+
+        in_library = [
+            r for r in existing if str(r.get("status")) in LIBRARY_MOMENT_STATUSES
+        ]
+        if in_library:
+            duplicates += 1
+            created.append(public_candidate(in_library[0], api_base=_api_public_base()))
+            continue
+
+        reusable = next(
+            (r for r in existing if str(r.get("status")) == "awaiting_review"), None
+        )
+        if reusable is not None:
+            row = reusable
+            custom_caption = moment.get("caption")
+            if custom_caption and custom_caption != row.get("caption"):
+                try:
+                    row = update_candidate(
+                        sb, str(row.get("id")), caption=custom_caption
+                    )
+                except Exception as exc:
+                    print(f"  [WARN] studio caption update failed: {exc}")
+            cid = str(row.get("id") or "").strip()
+            if process and cid:
+                try:
+                    updated = approve_candidate(sb, cid)
+                    render_ids.append(cid)
+                    created.append(public_candidate(updated, api_base=_api_public_base()))
+                except Exception as exc:
+                    failures.append(f"{cid}: {exc}")
+                    created.append(public_candidate(row, api_base=_api_public_base()))
+            else:
+                created.append(public_candidate(row, api_base=_api_public_base()))
+            continue
+
         caption = moment.get("caption")
         hook_archetype = None
         source_comments: list[dict[str, Any]] = []
@@ -1925,17 +2063,25 @@ def studio_process_to_library(
             f"Processing {queued} moment{'s' if queued != 1 else ''} with active templates — "
             "watch Library for final results."
         )
+    elif duplicates and n <= duplicates and not failures:
+        message = "Already rendering or in Library — nothing new to process."
     elif n:
         message = (
             f"Queued {n} moment{'s' if n != 1 else ''} for review in Discover."
         )
     else:
         message = "Nothing created."
+    if duplicates and queued:
+        message += (
+            f" Skipped {duplicates} duplicate moment{'s' if duplicates != 1 else ''}"
+            " (already rendering or in Library)."
+        )
 
     return {
         "success": True,
         "candidates": created,
         "processed": queued,
+        "duplicates": duplicates,
         "failures": failures,
         "message": message,
     }

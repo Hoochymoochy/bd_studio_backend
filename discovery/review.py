@@ -61,7 +61,16 @@ def approve_candidate(supabase, candidate_id: str) -> dict[str, Any]:
     Claim for local render immediately (status=rendering) so a remote discovery
     worker cannot race the same approval and fail on a foreign filesystem path.
     """
-    from discovery.candidates import get_candidate, update_candidate
+    from datetime import datetime, timezone
+
+    from discovery.candidates import (
+        DUPLICATE_DECLINE_REASON,
+        DUPLICATE_MOMENT_MESSAGE,
+        LIBRARY_MOMENT_STATUSES,
+        find_matching_candidates,
+        get_candidate,
+        update_candidate,
+    )
 
     candidate = get_candidate(supabase, candidate_id)
     if not candidate:
@@ -69,13 +78,50 @@ def approve_candidate(supabase, candidate_id: str) -> dict[str, Any]:
     if candidate.get("status") != "awaiting_review":
         raise ValueError(f"Candidate is not awaiting review (status={candidate.get('status')})")
 
-    return update_candidate(
-        supabase,
-        candidate_id,
-        status="rendering",
-        decline_reason=None,
-        error_message=None,
+    # Same moment already rendering / in Library (e.g. made from Studio, or a
+    # second Discover row) — don't render it twice.
+    try:
+        dupes = find_matching_candidates(
+            supabase,
+            youtube_url=str(candidate.get("youtube_url") or ""),
+            start_time=candidate.get("start_time"),
+            end_time=candidate.get("end_time"),
+            statuses=LIBRARY_MOMENT_STATUSES,
+            exclude_id=candidate_id,
+        )
+    except Exception as exc:
+        print(f"  [WARN] duplicate moment check failed for {candidate_id}: {exc}")
+        dupes = []
+    if dupes:
+        try:
+            update_candidate(
+                supabase,
+                candidate_id,
+                status="rejected_clip",
+                decline_reason=DUPLICATE_DECLINE_REASON,
+            )
+        except Exception as exc:
+            print(f"  [WARN] failed to retire duplicate {candidate_id}: {exc}")
+        raise ValueError(DUPLICATE_MOMENT_MESSAGE)
+
+    # Atomic claim: only one concurrent approve can move awaiting_review → rendering.
+    result = (
+        supabase.table("discovery_candidates")
+        .update(
+            {
+                "status": "rendering",
+                "decline_reason": None,
+                "error_message": None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        .eq("id", candidate_id)
+        .eq("status", "awaiting_review")
+        .execute()
     )
+    if not result.data:
+        raise ValueError("This moment is already being processed.")
+    return result.data[0]
 
 
 def decline_candidate(supabase, candidate_id: str, reason: str) -> dict[str, Any]:
