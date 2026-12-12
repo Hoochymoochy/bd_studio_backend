@@ -25,6 +25,9 @@ from ollama_caption import (
 YOUTUBE_TITLE_MAX = 100
 YOUTUBE_HASHTAG_LIMIT = 5  # YouTube ignores all hashtags past 15; 3-5 is the sweet spot
 TIKTOK_HASHTAG_LIMIT = 6
+# Generate only what actually posts on every platform, so the preview never
+# shows "not posted" tags for untouched copy.
+GENERATED_HASHTAGS = min(YOUTUBE_HASHTAG_LIMIT, TIKTOK_HASHTAG_LIMIT)
 HASHTAG_MAX_LEN = 30
 
 BASE_HASHTAGS = ["djset", "dj", "clubbing", "electronicmusic"]
@@ -61,9 +64,9 @@ Return ONLY a JSON object with these keys:
   moment). No hashtags, no links.
 - "tiktok_caption": string, max 110 chars. Punchy, casual, different wording from
   the hook and the YouTube title. No hashtags.
-- "hashtags": array of 6-8 lowercase strings without the # symbol. Mix artist/
-  venue/genre tags with a couple of broad discovery tags (e.g. djset, clubbing).
-  No spaces, no duplicates.
+- "hashtags": array of exactly 5 lowercase strings without the # symbol, most
+  specific first (artist/venue/genre), then at most two broad discovery tags
+  (e.g. djset, clubbing). No spaces, no duplicates.
 
 No markdown, no commentary, only the JSON object."""
 
@@ -162,7 +165,7 @@ def _derive_hashtags(
     for base in BASE_HASHTAGS:
         if base not in tags:
             tags.append(base)
-    return normalize_hashtags(tags)[:8]
+    return normalize_hashtags(tags)[:GENERATED_HASHTAGS]
 
 
 def _fallback_copy(hook: str, set_title: str, comments: list[str]) -> dict[str, Any]:
@@ -301,7 +304,7 @@ def generate_publish_copy(
     tags = normalize_hashtags(data.get("hashtags"))
     # Backfill with derived tags so we always land on a healthy set.
     for tag in fallback["hashtags"]:
-        if len(tags) >= 8:
+        if len(tags) >= GENERATED_HASHTAGS:
             break
         if tag not in tags:
             tags.append(tag)
@@ -313,5 +316,5 @@ def generate_publish_copy(
         "youtube_title": youtube_title,
         "youtube_description": youtube_description,
         "tiktok_caption": tiktok_caption,
-        "hashtags": tags[:8],
+        "hashtags": tags[:GENERATED_HASHTAGS],
     }
