@@ -5,6 +5,7 @@ YouTube Shorts publish via Data API v3 using per-creator OAuth tokens.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,6 @@ PRIVACY_MAP = {
 
 def ensure_fresh_token(owner_id: str) -> dict[str, Any]:
     from creator_credentials import get_youtube_secrets, save_youtube_tokens
-    from datetime import datetime, timezone
 
     secrets = get_youtube_secrets(owner_id)
     if not secrets:
@@ -74,7 +74,9 @@ def publish_video_file(
     description: str = "",
     privacy: str = "public",
     tags: list[str] | None = None,
+    publish_at: datetime | None = None,
 ) -> dict[str, Any]:
+    """Upload a Short. With ``publish_at`` YouTube holds it private and releases it then."""
     if not video_path.is_file():
         raise RuntimeError(f"Video not found: {video_path}")
 
@@ -84,6 +86,17 @@ def publish_video_file(
     force = (os.environ.get("YOUTUBE_FORCE_PRIVACY") or "").strip().lower()
     if force in PRIVACY_MAP:
         privacy_status = PRIVACY_MAP[force]
+    publish_at_str: str | None = None
+    if publish_at is not None:
+        # Native scheduling: upload private with a future publishAt and YouTube
+        # flips it public at that time.
+        if publish_at.tzinfo is None:
+            publish_at = publish_at.replace(tzinfo=timezone.utc)
+        publish_at = publish_at.astimezone(timezone.utc)
+        if publish_at <= datetime.now(timezone.utc):
+            raise RuntimeError("Scheduled time must be in the future.")
+        publish_at_str = publish_at.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        privacy_status = "private"
 
     from publish_copy import YOUTUBE_HASHTAG_LIMIT, append_hashtags, normalize_hashtags
 
@@ -135,6 +148,8 @@ def publish_video_file(
             "selfDeclaredMadeForKids": False,
         },
     }
+    if publish_at_str:
+        body["status"]["publishAt"] = publish_at_str
     media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True, mimetype="video/mp4")
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
@@ -152,6 +167,7 @@ def publish_video_file(
         "video_id": video_id,
         "url": shorts_url,
         "privacy_status": privacy_status,
+        "publish_at": publish_at_str,
         "display_name": secrets.get("display_name"),
         "title": yt_title,
         "description": desc,

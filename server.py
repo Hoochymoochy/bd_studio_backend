@@ -579,6 +579,105 @@ def api_youtube_publish(
     }
 
 
+@app.get("/api/creator-connections/schedule", tags=["Publishing"])
+def api_schedule_list(
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """List this creator's scheduled (and recently finished) posts."""
+    import post_schedule
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to view scheduled posts.")
+    return {"success": True, "items": post_schedule.list_entries(oid)}
+
+
+@app.post("/api/creator-connections/schedule", tags=["Publishing"])
+def api_schedule_create(
+    payload: dict[str, Any] | None = Body(default=None),
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """
+    Schedule a rendered clip on YouTube using YouTube's native scheduling.
+
+    The clip uploads now as private with ``publishAt``; YouTube makes it public
+    at that time, so this server doesn't need to be running then.
+    """
+    import post_schedule
+    from publish_copy import normalize_hashtags
+    from youtube_publish import publish_video_file
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to schedule posts.")
+
+    body = payload or {}
+    platform = str(body.get("platform") or "youtube").strip().lower()
+    if platform != "youtube":
+        raise HTTPException(status_code=400, detail=f"Scheduling isn't available for {platform} yet.")
+    clip_id = str(body.get("clip_id") or "").strip()
+    if not clip_id:
+        raise HTTPException(status_code=400, detail="clip_id is required")
+    title = str(body.get("title") or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="A YouTube title is required.")
+    variant = str(body.get("variant") or "").strip() or None
+    video_path = _clip_mp4_path(clip_id, variant=variant)
+    if not video_path:
+        raise HTTPException(status_code=404, detail=f"Rendered video not found for clip {clip_id}")
+    try:
+        when = post_schedule.validate_future(body.get("scheduled_at"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    try:
+        result = publish_video_file(
+            oid,
+            video_path,
+            title=title,
+            description=str(body.get("description") or "").strip(),
+            tags=normalize_hashtags(body.get("hashtags")),
+            publish_at=when,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    entry = post_schedule.add_entry(
+        oid,
+        platform="youtube",
+        clip_id=clip_id,
+        scheduled_at=when,
+        video_id=str(result["video_id"]),
+        url=str(result["url"]),
+        title=str(result.get("title") or title),
+        label=str(body.get("label") or ""),
+    )
+    return {"success": True, "item": entry}
+
+
+@app.delete("/api/creator-connections/schedule/{entry_id}", tags=["Publishing"])
+def api_schedule_remove(
+    entry_id: str,
+    x_braindance_owner_id: Optional[str] = Header(default=None, alias="X-Braindance-Owner-Id"),
+):
+    """
+    Remove an entry from the Library list.
+
+    The video itself stays on YouTube — our OAuth scope can't edit or delete
+    videos, so cancelling a scheduled release is done in YouTube Studio.
+    """
+    import post_schedule
+
+    oid = _request_owner_id(None, x_braindance_owner_id)
+    if not oid:
+        raise HTTPException(status_code=401, detail="Sign in to manage scheduled posts.")
+    try:
+        entry = post_schedule.remove_entry(oid, entry_id.strip())
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Scheduled post not found.") from None
+    return {"success": True, "item": entry}
+
+
 @app.post("/api/creator-connections/publish-copy", tags=["Publishing"])
 def api_publish_copy(
     payload: dict[str, Any] | None = Body(default=None),
